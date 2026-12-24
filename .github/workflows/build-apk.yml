@@ -1,5 +1,4 @@
-name: Build Albani APK
-# Workflow prepared for the current split upload
+name: Build complete Albani Android app
 
 on:
   push:
@@ -18,119 +17,137 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
-      - name: Checkout repository
+      - name: Checkout all uploaded source parts
         uses: actions/checkout@v4
         with:
           lfs: true
 
-      - name: Prepare tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y p7zip-full unzip
-          java -version
+      - name: Install archive tools
+        run: sudo apt-get update && sudo apt-get install -y p7zip-full unzip
 
-      - name: Reconstruct uploaded parts
+      - name: Reassemble and extract the complete source archive
         shell: bash
         run: |
           set -euo pipefail
           shopt -s nullglob
           parts=( *.001 *.002 *.003 *.004 )
-          if [ "${#parts[@]}" -eq 0 ]; then
-            echo "::error::No split archive parts (.001, .002, etc.) were found."
+          if [ "${#parts[@]}" -lt 2 ]; then
+            echo "::error::Expected the split source archive parts; found ${#parts[@]}."
             exit 1
           fi
-          printf 'Found parts:\n'
-          printf ' - %s\n' "${parts[@]}"
-          cat "${parts[@]}" > /tmp/albani-upload.bin
-          mkdir -p extracted
-          if unzip -t /tmp/albani-upload.bin >/dev/null 2>&1; then
-            unzip -q /tmp/albani-upload.bin -d extracted
-          elif 7z t /tmp/albani-upload.bin >/dev/null 2>&1; then
-            7z x /tmp/albani-upload.bin -oextracted -y
-          elif file /tmp/albani-upload.bin | grep -qi 'Android package'; then
-            mkdir -p output
-            cp /tmp/albani-upload.bin output/Albani.apk
-            echo "INPUT_IS_APK=true" >> "$GITHUB_ENV"
+          printf 'Archive parts in order:\n'
+          printf '  %s\n' "${parts[@]}"
+          cat "${parts[@]}" > /tmp/albani-source.bin
+          mkdir -p source
+          if unzip -t /tmp/albani-source.bin >/dev/null 2>&1; then
+            unzip -q /tmp/albani-source.bin -d source
+          elif 7z t /tmp/albani-source.bin >/dev/null 2>&1; then
+            7z x /tmp/albani-source.bin -osource -y
           else
-            echo "::error::The joined parts are not a readable ZIP/7z archive or APK. Check that every numbered part is present and in order."
-            file /tmp/albani-upload.bin
+            echo "::error::The uploaded parts do not reconstruct into a valid ZIP/7z source archive."
+            file /tmp/albani-source.bin
             exit 1
           fi
+          echo "Extracted source inventory:"
+          find source -maxdepth 3 -type f | head -100
 
-      - name: Locate Android project
-        if: env.INPUT_IS_APK != 'true'
+      - name: Find the actual full application root
         shell: bash
         run: |
           set -euo pipefail
-          ROOT="$(find extracted -type f \( -name gradlew -o -name settings.gradle -o -name settings.gradle.kts \) -printf '%h\n' | head -n1 || true)"
-          if [ -z "$ROOT" ]; then
-            echo "::error::Archive extracted, but no Gradle Android project (gradlew/settings.gradle) was found. This archive may contain an already-built app or unrelated files."
-            find extracted -maxdepth 3 -type f | head -80
+          mapfile -t wrappers < <(find source -type f -name gradlew -not -path '*/.gradle/*' | sort)
+          if [ "${#wrappers[@]}" -eq 0 ]; then
+            echo "::error::No Android Gradle wrapper exists in the uploaded source."
             exit 1
           fi
-          echo "PROJECT_ROOT=$ROOT" >> "$GITHUB_ENV"
-          echo "Android project found at: $ROOT"
-
-      - name: Build complete web application and sync Android assets
-        if: env.INPUT_IS_APK != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          PROJECT_DIR="$PROJECT_ROOT"
-          APP_ROOT="$(dirname "$PROJECT_DIR")"
-
-          # Capacitor projects keep package.json beside the android/ directory.
-          if [ ! -f "$APP_ROOT/package.json" ] && [ -f "$PROJECT_DIR/package.json" ]; then
-            APP_ROOT="$PROJECT_DIR"
-          fi
-          if [ ! -f "$APP_ROOT/package.json" ]; then
-            APP_ROOT="$(find extracted -type f -name package.json -printf '%h\\n' | while IFS= read -r dir; do
-              if [ -d "$dir/android" ] || [ "$dir" = "$(dirname "$PROJECT_DIR")" ]; then
-                printf '%s\\n' "$dir"
+          ANDROID_DIR="$(dirname "${wrappers[0]}")"
+          APP_ROOT=""
+          candidate="$(dirname "$ANDROID_DIR")"
+          if [ -f "$candidate/package.json" ]; then
+            APP_ROOT="$candidate"
+          elif [ -f "$ANDROID_DIR/package.json" ]; then
+            APP_ROOT="$ANDROID_DIR"
+          else
+            while IFS= read -r pkg; do
+              dir="$(dirname "$pkg")"
+              if [ -d "$dir/android" ] && [ -f "$dir/android/gradlew" ]; then
+                APP_ROOT="$dir"
                 break
               fi
-            done)"
+            done < <(find source -type f -name package.json -not -path '*/node_modules/*' | sort)
           fi
-
-          if [ -n "$APP_ROOT" ] && [ -f "$APP_ROOT/package.json" ]; then
-            echo "Full application source found at: $APP_ROOT"
-            cd "$APP_ROOT"
-            if [ -f package-lock.json ]; then
-              npm ci
-            elif [ -f pnpm-lock.yaml ]; then
-              corepack enable
-              pnpm install --frozen-lockfile
-            elif [ -f yarn.lock ]; then
-              corepack enable
-              yarn install --frozen-lockfile
-            else
-              npm install
-            fi
-
-            # Build the actual React/Vite/web application before packaging Android.
-            npm run build
-
-            # Capacitor copies the compiled web app into Android's assets directory.
-            if node -e "const p=require('./package.json'); process.exit((p.dependencies?.['@capacitor/core'] || p.devDependencies?.['@capacitor/core']) ? 0 : 1)"; then
-              npx cap sync android
-            fi
-            echo "APP_ROOT=$APP_ROOT" >> "$GITHUB_ENV"
-          else
-            echo "::error::No package.json was found beside the Android project. Refusing to package an Android shell without the complete app source."
+          if [ -z "$APP_ROOT" ] || [ ! -f "$APP_ROOT/package.json" ]; then
+            echo "::error::Could not locate package.json for the full web application beside the Android project."
             exit 1
           fi
+          if [ ! -f "$APP_ROOT/android/gradlew" ] && [ "$ANDROID_DIR" != "$APP_ROOT" ]; then
+            echo "::error::The selected app root does not contain its matching Android Gradle project."
+            exit 1
+          fi
+          echo "APP_ROOT=$APP_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_DIR=$ANDROID_DIR" >> "$GITHUB_ENV"
+          echo "Full application root: $APP_ROOT"
+          echo "Android project: $ANDROID_DIR"
+          echo "Source files: $(find "$APP_ROOT" -type f -not -path '*/node_modules/*' | wc -l)"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
 
       - name: Set up Java
-        if: env.INPUT_IS_APK != 'true'
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
+      - name: Install complete app dependencies and build web assets
+        working-directory: ${{ env.APP_ROOT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -e "const p=require('./package.json'); if (!p.scripts?.build) process.exit(2)" || {
+            echo "::error::package.json has no build script; refusing to build an Android shell."
+            exit 1
+          }
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund
+          elif [ -f pnpm-lock.yaml ]; then
+            corepack enable
+            pnpm install --frozen-lockfile
+          elif [ -f yarn.lock ]; then
+            corepack enable
+            yarn install --frozen-lockfile
+          else
+            npm install --no-audit --no-fund
+          fi
+          npm run build
+          if [ ! -s dist/index.html ]; then
+            echo "::error::The complete web build did not produce dist/index.html."
+            exit 1
+          fi
+          echo "Built web output:"
+          du -sh dist
+          find dist -maxdepth 3 -type f | head -80
+
+      - name: Sync the complete web application into Android
+        working-directory: ${{ env.APP_ROOT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! node -e "const p=require('./package.json'); process.exit((p.dependencies?.['@capacitor/core'] || p.devDependencies?.['@capacitor/core']) ? 0 : 1)"; then
+            echo "::error::The project is not configured as a Capacitor app; refusing to package an empty Android shell."
+            exit 1
+          fi
+          npx cap sync android
+          test -s android/app/src/main/assets/public/index.html
+          echo "Synced Android web assets:"
+          du -sh android/app/src/main/assets/public
+          find android/app/src/main/assets/public -maxdepth 3 -type f | head -80
+
       - name: Set up Android SDK
-        if: env.INPUT_IS_APK != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -138,35 +155,47 @@ jobs:
           if [ ! -x "$SDKMANAGER" ]; then
             SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort | tail -n1)"
           fi
-          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
-            echo "::error::Android sdkmanager was not found on the runner."
-            exit 1
-          fi
+          test -x "$SDKMANAGER"
           yes | "$SDKMANAGER" --licenses >/dev/null || true
           "$SDKMANAGER" "platform-tools" "platforms;android-35" "platforms;android-36" "build-tools;35.0.0" "build-tools;36.0.0"
-      - name: Build release APK
-        if: env.INPUT_IS_APK != 'true'
+
+      - name: Build installable signed debug APK from the complete app
+        working-directory: ${{ env.ANDROID_DIR }}
         shell: bash
         run: |
           set -euo pipefail
-          cd "$PROJECT_ROOT"
-          if [ ! -f ./gradlew ]; then
-            echo "::error::Gradle wrapper is missing. A reproducible Android build cannot be started safely."
-            exit 1
-          fi
           chmod +x ./gradlew
-          ./gradlew --no-daemon assembleRelease
+          ./gradlew --no-daemon clean assembleDebug
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK"
           mkdir -p "$GITHUB_WORKSPACE/output"
-          find . -type f -path '*/build/outputs/apk/*/*.apk' -exec cp {} "$GITHUB_WORKSPACE/output/" \;
-          if ! find "$GITHUB_WORKSPACE/output" -maxdepth 1 -name '*.apk' | grep -q .; then
-            echo "::error::Gradle completed but no APK was produced."
-            exit 1
-          fi
+          cp "$APK" "$GITHUB_WORKSPACE/output/Albani-Full-App-debug.apk"
+          python3 - <<'PY'
+          import zipfile
+          from pathlib import Path
+          p = Path("app/build/outputs/apk/debug/app-debug.apk")
+          with zipfile.ZipFile(p) as z:
+              names = z.namelist()
+              bad = z.testzip()
+              if bad:
+                  raise SystemExit(f"Corrupt APK entry: {bad}")
+              required = "assets/public/index.html"
+              if required not in names:
+                  raise SystemExit("APK is missing the compiled web app: assets/public/index.html")
+              js = [n for n in names if n.startswith("assets/public/") and n.endswith(".js")]
+              if not js:
+                  raise SystemExit("APK is missing compiled JavaScript application bundles.")
+              total = sum(z.getinfo(n).file_size for n in js)
+              print(f"Verified compiled JavaScript bundles: {len(js)} files, {total:,} bytes")
+              if total < 50000:
+                  raise SystemExit("Compiled app bundle is unexpectedly small; refusing to publish a shell APK.")
+          print(f"Verified APK: {p.stat().st_size:,} bytes")
+          PY
 
-      - name: Upload APK artifact
+      - name: Upload full app APK
         uses: actions/upload-artifact@v4
         with:
-          name: Albani-APK
-          path: output/*.apk
+          name: Albani-Full-App-Installable
+          path: output/Albani-Full-App-debug.apk
           if-no-files-found: error
           retention-days: 14
