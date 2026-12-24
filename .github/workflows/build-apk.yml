@@ -73,6 +73,55 @@ jobs:
           echo "PROJECT_ROOT=$ROOT" >> "$GITHUB_ENV"
           echo "Android project found at: $ROOT"
 
+      - name: Build complete web application and sync Android assets
+        if: env.INPUT_IS_APK != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          PROJECT_DIR="$PROJECT_ROOT"
+          APP_ROOT="$(dirname "$PROJECT_DIR")"
+
+          # Capacitor projects keep package.json beside the android/ directory.
+          if [ ! -f "$APP_ROOT/package.json" ] && [ -f "$PROJECT_DIR/package.json" ]; then
+            APP_ROOT="$PROJECT_DIR"
+          fi
+          if [ ! -f "$APP_ROOT/package.json" ]; then
+            APP_ROOT="$(find extracted -type f -name package.json -printf '%h\\n' | while IFS= read -r dir; do
+              if [ -d "$dir/android" ] || [ "$dir" = "$(dirname "$PROJECT_DIR")" ]; then
+                printf '%s\\n' "$dir"
+                break
+              fi
+            done)"
+          fi
+
+          if [ -n "$APP_ROOT" ] && [ -f "$APP_ROOT/package.json" ]; then
+            echo "Full application source found at: $APP_ROOT"
+            cd "$APP_ROOT"
+            if [ -f package-lock.json ]; then
+              npm ci
+            elif [ -f pnpm-lock.yaml ]; then
+              corepack enable
+              pnpm install --frozen-lockfile
+            elif [ -f yarn.lock ]; then
+              corepack enable
+              yarn install --frozen-lockfile
+            else
+              npm install
+            fi
+
+            # Build the actual React/Vite/web application before packaging Android.
+            npm run build
+
+            # Capacitor copies the compiled web app into Android's assets directory.
+            if node -e "const p=require('./package.json'); process.exit((p.dependencies?.['@capacitor/core'] || p.devDependencies?.['@capacitor/core']) ? 0 : 1)"; then
+              npx cap sync android
+            fi
+            echo "APP_ROOT=$APP_ROOT" >> "$GITHUB_ENV"
+          else
+            echo "::error::No package.json was found beside the Android project. Refusing to package an Android shell without the complete app source."
+            exit 1
+          fi
+
       - name: Set up Java
         if: env.INPUT_IS_APK != 'true'
         uses: actions/setup-java@v4
