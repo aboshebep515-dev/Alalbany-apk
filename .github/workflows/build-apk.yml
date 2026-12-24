@@ -135,27 +135,31 @@ jobs:
             exit 1
           fi
           npm run build
-          # The single-file build inlines the app as a classic script in <head>.
-          # "defer" does not defer inline classic scripts, so React ran before #root existed.
-          # Move that exact app script after the root element, preserving its classic-script behavior.
+          # Inline classic scripts execute immediately even when marked defer.
+          # Move the bundled app script below the React root so the mount target exists.
           python3 - <<'PY'
           from pathlib import Path
-          import re
           p = Path("dist/index.html")
           html = p.read_text(encoding="utf-8")
-          match = re.search(r'<script\\s+defer\\s*>(.*?)</script>', html, flags=re.S | re.I)
-          if not match:
-              raise SystemExit("Expected the inlined application script in dist/index.html was not found.")
-          script = match.group(0)
-          html = html[:match.start()] + html[match.end():]
-          root = re.search(r'<div\\s+id=["\\']root["\\']\\s*>\\s*</div>', html, flags=re.I)
-          if not root:
-              raise SystemExit("React root element was not found in dist/index.html.")
-          html = html[:root.end()] + "\\n" + script + html[root.end():]
-          if html.index('id="root"') > html.index(script):
-              raise SystemExit("Application script still appears before the React root.")
+          script_start = html.find("<script defer>")
+          if script_start < 0:
+              raise SystemExit("Bundled inline script was not found.")
+          script_end = html.find("</script>", script_start)
+          if script_end < 0:
+              raise SystemExit("Bundled inline script closing tag was not found.")
+          script_end += len("</script>")
+          script = html[script_start:script_end]
+          html = html[:script_start] + html[script_end:]
+          root = '<div id="root"></div>'
+          root_end = html.find(root)
+          if root_end < 0:
+              raise SystemExit("React root element was not found.")
+          root_end += len(root)
+          html = html[:root_end] + "\\n" + script + html[root_end:]
+          if html.find(root) > html.find(script):
+              raise SystemExit("App script remains before the React root.")
           p.write_text(html, encoding="utf-8")
-          print("Verified: app script now runs after the React root exists.")
+          print("Verified app script is placed after the React root.")
           PY
           if [ ! -s dist/index.html ]; then
             echo "::error::The complete web build did not produce dist/index.html."
