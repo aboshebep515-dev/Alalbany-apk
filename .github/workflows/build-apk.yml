@@ -1,0 +1,111 @@
+name: Build Albani APK
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-apk.yml'
+      - '*.001'
+      - '*.002'
+      - '*.003'
+      - '*.004'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Prepare tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y p7zip-full unzip
+          java -version
+
+      - name: Reconstruct uploaded parts
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          parts=( *.001 *.002 *.003 *.004 )
+          if [ "${#parts[@]}" -eq 0 ]; then
+            echo "::error::No split archive parts (.001, .002, etc.) were found."
+            exit 1
+          fi
+          printf 'Found parts:\n'
+          printf ' - %s\n' "${parts[@]}"
+          cat "${parts[@]}" > /tmp/albani-upload.bin
+          mkdir -p extracted
+          if unzip -t /tmp/albani-upload.bin >/dev/null 2>&1; then
+            unzip -q /tmp/albani-upload.bin -d extracted
+          elif 7z t /tmp/albani-upload.bin >/dev/null 2>&1; then
+            7z x /tmp/albani-upload.bin -oextracted -y
+          elif file /tmp/albani-upload.bin | grep -qi 'Android package'; then
+            mkdir -p output
+            cp /tmp/albani-upload.bin output/Albani.apk
+            echo "INPUT_IS_APK=true" >> "$GITHUB_ENV"
+          else
+            echo "::error::The joined parts are not a readable ZIP/7z archive or APK. Check that every numbered part is present and in order."
+            file /tmp/albani-upload.bin
+            exit 1
+          fi
+
+      - name: Locate Android project
+        if: env.INPUT_IS_APK != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$(find extracted -type f \( -name gradlew -o -name settings.gradle -o -name settings.gradle.kts \) -printf '%h\n' | head -n1 || true)"
+          if [ -z "$ROOT" ]; then
+            echo "::error::Archive extracted, but no Gradle Android project (gradlew/settings.gradle) was found. This archive may contain an already-built app or unrelated files."
+            find extracted -maxdepth 3 -type f | head -80
+            exit 1
+          fi
+          echo "PROJECT_ROOT=$ROOT" >> "$GITHUB_ENV"
+          echo "Android project found at: $ROOT"
+
+      - name: Set up Java
+        if: env.INPUT_IS_APK != 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        if: env.INPUT_IS_APK != 'true'
+        uses: android-actions/setup-android@v3
+
+      - name: Build release APK
+        if: env.INPUT_IS_APK != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_ROOT"
+          if [ ! -f ./gradlew ]; then
+            echo "::error::Gradle wrapper is missing. A reproducible Android build cannot be started safely."
+            exit 1
+          fi
+          chmod +x ./gradlew
+          ./gradlew --no-daemon assembleRelease
+          mkdir -p "$GITHUB_WORKSPACE/output"
+          find . -type f -path '*/build/outputs/apk/*/*.apk' -exec cp {} "$GITHUB_WORKSPACE/output/" \;
+          if ! find "$GITHUB_WORKSPACE/output" -maxdepth 1 -name '*.apk' | grep -q .; then
+            echo "::error::Gradle completed but no APK was produced."
+            exit 1
+          fi
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Albani-APK
+          path: output/*.apk
+          if-no-files-found: error
+          retention-days: 14
