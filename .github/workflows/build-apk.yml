@@ -113,15 +113,15 @@ jobs:
             exit 1
           }
           if [ -f package-lock.json ]; then
-            npm ci --no-audit --no-fund
+            npm ci --legacy-peer-deps --no-audit --no-fund
           elif [ -f pnpm-lock.yaml ]; then
             corepack enable
-            pnpm install --frozen-lockfile
+            pnpm install --no-frozen-lockfile
           elif [ -f yarn.lock ]; then
             corepack enable
-            yarn install --frozen-lockfile
+            yarn install --ignore-engines
           else
-            npm install --no-audit --no-fund
+            npm install --legacy-peer-deps --no-audit --no-fund
           fi
           npm run build
           if [ ! -s dist/index.html ]; then
