@@ -123,6 +123,17 @@ jobs:
           else
             npm install --legacy-peer-deps --no-audit --no-fund
           fi
+          # Restore the expected image path in the temporary build workspace.
+          if [ ! -f src/assets/logo.jpg ] && [ -f public/logo.png ]; then
+            sudo apt-get update
+            sudo apt-get install -y imagemagick
+            mkdir -p src/assets
+            magick public/logo.png -quality 92 src/assets/logo.jpg
+          fi
+          if [ ! -f src/assets/logo.jpg ]; then
+            echo "::error::Required logo asset is missing and no source logo was found."
+            exit 1
+          fi
           npm run build
           if [ ! -s dist/index.html ]; then
             echo "::error::The complete web build did not produce dist/index.html."
