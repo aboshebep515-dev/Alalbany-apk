@@ -135,6 +135,28 @@ jobs:
             exit 1
           fi
           npm run build
+          # The single-file build inlines the app as a classic script in <head>.
+          # "defer" does not defer inline classic scripts, so React ran before #root existed.
+          # Move that exact app script after the root element, preserving its classic-script behavior.
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          p = Path("dist/index.html")
+          html = p.read_text(encoding="utf-8")
+          match = re.search(r'<script\\s+defer\\s*>(.*?)</script>', html, flags=re.S | re.I)
+          if not match:
+              raise SystemExit("Expected the inlined application script in dist/index.html was not found.")
+          script = match.group(0)
+          html = html[:match.start()] + html[match.end():]
+          root = re.search(r'<div\\s+id=["\\']root["\\']\\s*>\\s*</div>', html, flags=re.I)
+          if not root:
+              raise SystemExit("React root element was not found in dist/index.html.")
+          html = html[:root.end()] + "\\n" + script + html[root.end():]
+          if html.index('id="root"') > html.index(script):
+              raise SystemExit("Application script still appears before the React root.")
+          p.write_text(html, encoding="utf-8")
+          print("Verified: app script now runs after the React root exists.")
+          PY
           if [ ! -s dist/index.html ]; then
             echo "::error::The complete web build did not produce dist/index.html."
             exit 1
